@@ -15,6 +15,7 @@ import asyncio
 import zipfile
 import time
 import math
+from collections import OrderedDict
 from copy import deepcopy
 from inotify_simple import INotify
 from inotify_simple import flags as iFlags
@@ -908,7 +909,7 @@ class FileManager:
                     "File is loaded, upload not permitted", 403)
         finfo = await self._process_uploaded_file(upload_info)
         await self.gcode_metadata.parse_metadata(
-            upload_info['filename'], finfo).wait()
+            upload_info['filename'], finfo, upload=True).wait()
         started: bool = False
         queued: bool = False
         if upload_info['start_print']:
@@ -939,8 +940,8 @@ class FileManager:
         self, upload_info: Dict[str, Any]
     ) -> Dict[str, Any]:
         finfo = await self._process_uploaded_file(upload_info)
-        await self.gcode_metadata.parse_3mf_thumbnail(
-            upload_info['filename'], finfo).wait()
+        await self.gcode_metadata.parse_metadata(
+            upload_info['filename'], finfo, upload=True).wait()
 
         dest_path: str = upload_info["dest_path"]
         root: str = upload_info["root"]
@@ -1402,7 +1403,6 @@ class BaseFileSystemObserver:
             path_info['ufp_path'] = file_path
         elif ext == '.3mf':
             path_info['_3mf_path'] = file_path
-            return self.gcode_metadata.parse_3mf_thumbnail(rel_path, path_info)
         return self.gcode_metadata.parse_metadata(rel_path, path_info)
 
     def _scan_directory_metadata(
@@ -2346,8 +2346,8 @@ class MetadataStorage:
         # That said, in the future all components that access metadata should
         # be refactored to do so asynchronously.
         self.metadata: Dict[str, Any] = self.mddb.as_dict()
-        self.pending_requests: Dict[
-            str, Tuple[Dict[str, Any], asyncio.Event]] = {}
+        self.pending_requests: OrderedDict[
+            str, Tuple[Dict[str, Any], asyncio.Event]] = OrderedDict()
         self.busy: bool = False
 
     def prune_storage(self) -> None:
@@ -2409,12 +2409,14 @@ class MetadataStorage:
         if path_info.get('ufp_path', None) is not None:
             # UFP files always need processing
             return False
-        if path_info.get('_3mf_path', None) is not None:
+        mdata = self.metadata.get(fname)
+        if not mdata:
             return False
-        mdata: Dict[str, Any]
-        mdata = self.metadata.get(fname, {'size': "", 'modified': 0})
+        # A failed extraction can leave a size/mtime placeholder without a UUID.
+        if '_3mf_path' in path_info and not mdata.get('uuid'):
+            return False
         for field in ['size', 'modified']:
-            if mdata[field] != path_info.get(field, None):
+            if field not in mdata or mdata[field] != path_info.get(field):
                 return False
         return True
 
@@ -2533,20 +2535,27 @@ class MetadataStorage:
 
     def parse_metadata(self,
                        fname: str,
-                       path_info: Dict[str, Any]
+                       path_info: Dict[str, Any],
+                       *,
+                       upload: bool = False
                        ) -> asyncio.Event:
-        if fname in self.pending_requests:
-            return self.pending_requests[fname][1]
-        mevt = asyncio.Event()
-        ext = os.path.splitext(fname)[1]
-        if (
-            ext not in VALID_GCODE_EXTS or
+        pending = self.pending_requests.get(fname)
+        if pending and not upload:
+            return pending[1]
+        mevt = pending[1] if pending else asyncio.Event()
+        if not upload and (
+            os.path.splitext(fname)[1].lower() not in VALID_GCODE_EXTS or
             self._has_valid_data(fname, path_info)
         ):
-            # request already pending or not necessary
             mevt.set()
             return mevt
+        if upload:
+            # A replacement can have the same size and timestamp. Keep existing
+            # waiters but force extraction of the newly installed file.
+            path_info = dict(path_info, _upload=True)
         self.pending_requests[fname] = (path_info, mevt)
+        if upload:
+            self.pending_requests.move_to_end(fname, last=False)
         if self.busy:
             return mevt
         self.busy = True
@@ -2554,46 +2563,12 @@ class MetadataStorage:
         event_loop.register_callback(self._process_metadata_update)
         return mevt
 
-    async def _process_3mf_metadata_update(self) -> None:
-        while self.pending_requests:
-            fname, (path_info, mevt) = \
-                list(self.pending_requests.items())[0]
-            ufp_path: Optional[str] = path_info.get('ufp_path', None)
-            _3mf_path: Optional[str] = path_info.get('_3mf_path', None)
-            retries = 3
-            while retries:
-                try:
-                    await self._run_extract_metadata(fname, ufp_path, _3mf_path)
-                except Exception:
-                    logging.exception("Error running extract_metadata.py")
-                    retries -= 1
-                else:
-                    break
-            self.pending_requests.pop(fname, None)
-            mevt.set()
-        self.busy = False
-
-    def parse_3mf_thumbnail(self,
-                            fname: str,
-                            path_info: Dict[str, Any]
-                            ) -> asyncio.Event:
-        if fname in self.pending_requests:
-            return self.pending_requests[fname][1]
-        mevt = asyncio.Event()
-        # ext = os.path.splitext(fname)[1]
-        self.pending_requests[fname] = (path_info, mevt)
-        if self.busy:
-            return mevt
-        self.busy = True
-        event_loop = self.server.get_event_loop()
-        event_loop.register_callback(self._process_3mf_metadata_update)
-        return mevt
-
     async def _process_metadata_update(self) -> None:
         while self.pending_requests:
-            fname, (path_info, mevt) = \
-                list(self.pending_requests.items())[0]
-            if self._has_valid_data(fname, path_info):
+            fname, (path_info, mevt) = next(iter(self.pending_requests.items()))
+            if (not path_info.get('_upload') and
+                    self._has_valid_data(fname, path_info)):
+                self.pending_requests.pop(fname)
                 mevt.set()
                 continue
             ufp_path: Optional[str] = path_info.get('ufp_path', None)
@@ -2608,15 +2583,7 @@ class MetadataStorage:
                 else:
                     break
             else:
-                if ufp_path is None:
-                    self.metadata[fname] = {
-                        'size': path_info.get('size', 0),
-                        'modified': path_info.get('modified', 0),
-                        'print_start_time': None,
-                        'job_id': None
-                    }
-                    self.mddb[fname] = self.metadata[fname]
-                if _3mf_path is None:
+                if _3mf_path is None or ufp_path is None:
                     self.metadata[fname] = {
                         'size': path_info.get('size', 0),
                         'modified': path_info.get('modified', 0),
@@ -2626,7 +2593,11 @@ class MetadataStorage:
                     self.mddb[fname] = self.metadata[fname]
                 logging.info(
                     f"Unable to extract medatadata from file: {fname}")
-            self.pending_requests.pop(fname, None)
+            # An upload may have replaced this request during extraction.
+            # Only the latest request may release the shared event.
+            if self.pending_requests[fname][0] is not path_info:
+                continue
+            self.pending_requests.pop(fname)
             mevt.set()
         self.busy = False
 
